@@ -13,6 +13,7 @@ const configs = {
 };
 const key="cap-personnel-v1";
 const blank=()=>({version:1,profile:{name:"",focus:"Études et projets",theme:"forest",widgets:["projects","tasks","study","books"]},business:[],projects:[],tasks:[],study:[],books:[],finance:[],calendar:[],habits:[]});
+let cloudController=null, cloudUserId=null, supabaseClient=null, authSession=null;
 let db=blank(), page="home", editing=null, query="", deferred, importMode="restore";
 try {const saved=JSON.parse(localStorage.getItem(key));if(saved) db=validate(saved)}catch(e){console.error(e)}
 function validate(x){if(!x||x.version!==1)throw Error("Format de sauvegarde inconnu");let out=blank();out.profile=profileValues(x.profile);for(const k of Object.keys(configs)){if(x[k]===undefined&&k==="business")continue;if(!Array.isArray(x[k]))throw Error("Données invalides");out[k]=x[k].filter(v=>v&&typeof v.name==="string").map(v=>({...v,id:String(v.id||uid())}));}return out}
@@ -25,7 +26,23 @@ function applyProfile(){
  document.documentElement.dataset.theme=db.profile.theme;
 }
 function uid(){return globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2)}
-function save(){try{localStorage.setItem(key,JSON.stringify(db));return true}catch(e){alert("Stockage indisponible. Exportez une sauvegarde avant de quitter.");return false}}
+function save(){try{localStorage.setItem(key,JSON.stringify(db));if(cloudController)cloudController.schedule();return true}catch(e){alert("Stockage indisponible. Exportez une sauvegarde avant de quitter.");return false}}
+// À appeler lorsque l'application dispose d'un client Supabase connecté.
+// Les données de référence restent propres à ce navigateur.
+function startCapCloud(client,userId){
+ if(!globalThis.CapCloud)throw Error("Module de synchronisation indisponible");
+ if(cloudController&&cloudUserId===userId)return cloudController.run();
+ if(cloudController)cloudController.stop();
+ cloudUserId=userId;
+ cloudController=CapCloud.create({
+  client,userId,emptyData:blank(),getLocal:()=>db,
+  setLocal:data=>{db=validate(data);localStorage.setItem(key,JSON.stringify(db));render()},
+  loadBase:()=>{try{return JSON.parse(localStorage.getItem(key+"-cloud-base"))}catch{return null}},
+  saveBase:data=>localStorage.setItem(key+"-cloud-base",JSON.stringify(data)),
+  onStatus:message=>{const el=document.getElementById("cloud-status");if(el)el.textContent=message;const detail=document.getElementById("cloud-detail");if(detail)detail.textContent=message}
+ });
+ return cloudController.run();
+}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const today=()=>{let d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-")};
@@ -89,7 +106,15 @@ function mergeBackup(current,incoming){
  return {data:result,conflicts};
 }
 function download(name,data,mime){let u=URL.createObjectURL(new Blob([data],{type:mime}));let a=document.createElement("a");a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
-function settings(){$("content").innerHTML='<div class="grid"><div class="card"><h2>Sauvegarde</h2><p>Exportez toutes vos données dans un fichier JSON. Sur un autre appareil, restaurez ce fichier ou fusionnez-le avec les données présentes. La fusion est manuelle et conserve les versions différentes séparément.</p><div class="actions"><button data-backup>Exporter</button><button class="secondary" data-restore>Restaurer</button><button class="secondary" data-merge>Fusionner une sauvegarde</button></div></div><div class="card"><h2>Installation</h2><p>Sur PC, lancez le serveur fourni avec le dossier. Sur Android, ouvrez l’application depuis une adresse HTTPS et utilisez « Ajouter à l’écran d’accueil » dans le navigateur.</p><p class="muted">Les données restent dans ce navigateur. Les sauvegardes ne sont pas synchronisées automatiquement.</p></div></div><div class="card"><h2>Calendrier Outlook</h2><p>Dans Agenda, importez ou exportez un fichier .ics. Les modifications ultérieures dans Outlook ne sont pas synchronisées automatiquement.</p></div>'}
+function settings(){
+ const configured=!!(window.CAP_SUPABASE_CONFIG?.url&&window.CAP_SUPABASE_CONFIG?.publishableKey&&!window.CAP_SUPABASE_CONFIG.url.includes("VOTRE_")&&!window.CAP_SUPABASE_CONFIG.publishableKey.includes("VOTRE_")&&supabaseClient);
+ const account=authSession?.user;
+ $("content").innerHTML='<div class="card"><h2>Synchronisation entre appareils</h2><p>Connectez-vous avec votre compte personnel pour retrouver les mêmes données sur votre PC et votre téléphone.</p><p id="auth-message" class="muted">'+(configured?(account?'Connecté : '+esc(account.email||'compte personnel'):'Non connecté.'):'Configuration Supabase à compléter dans supabase-config.js.')+'</p>'+(account?'<div class="actions"><button id="cloud-logout" class="secondary">Se déconnecter</button></div>':('<form id="cloud-login"><label for="cloud-email">Adresse e-mail</label><input id="cloud-email" type="email" autocomplete="username" required><label for="cloud-password">Mot de passe</label><input id="cloud-password" type="password" autocomplete="current-password" required><div class="actions"><button type="submit" '+(configured?'':'disabled')+'>Se connecter</button></div></form>'))+'<p class="muted">État : <span id="cloud-detail">'+(account?'Connexion en cours…':'En attente de connexion')+'</span></p></div><div class="grid"><div class="card"><h2>Sauvegarde</h2><p>Exportez toutes vos données dans un fichier JSON. Sur un autre appareil, restaurez le JSON ou fusionnez-le avec les données présentes.</p><div class="actions"><button data-backup>Exporter</button><button class="secondary" data-restore>Restaurer</button><button class="secondary" data-merge>Fusionner une sauvegarde</button></div></div><div class="card"><h2>Installation</h2><p>Sur PC, lancez le serveur fourni avec le dossier. Sur Android, ouvrez l’application depuis une adresse HTTPS et utilisez « Ajouter à l’écran d’accueil ».</p><p class="muted">Une connexion Internet est nécessaire pour synchroniser. Les données restent également conservées localement.</p></div></div><div class="card"><h2>Calendrier Outlook</h2><p>Dans Agenda, importez ou exportez un fichier .ics. Les modifications ultérieures dans Outlook ne sont pas synchronisées automatiquement.</p></div>';
+ const login=$("cloud-login");
+ if(login)login.onsubmit=async e=>{e.preventDefault();const msg=$("auth-message");msg.textContent="Connexion en cours…";try{const {error}=await supabaseClient.auth.signInWithPassword({email:$("cloud-email").value.trim(),password:$("cloud-password").value});if(error)throw error;msg.textContent="Connexion réussie."}catch(err){msg.textContent="Connexion impossible : "+err.message}};
+ const logout=$("cloud-logout");
+ if(logout)logout.onclick=async()=>{logout.disabled=true;const {error}=await supabaseClient.auth.signOut();if(error){logout.disabled=false;alert("Déconnexion impossible : "+error.message)}};
+}
 $("restore").onchange=async e=>{let f=e.target.files[0];if(!f)return;try{let next=validate(JSON.parse(await f.text()));
 if(importMode==="merge"){
  if(confirm("Fusionner cette sauvegarde avec les données présentes ? Les versions différentes seront conservées séparément.")){
@@ -123,7 +148,25 @@ calInput.onchange=async()=>{let f=calInput.files[0];if(!f)return;let raw=(await 
 window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferred=e;$("install").hidden=false});
 $("install").onclick=async()=>{if(deferred){await deferred.prompt();deferred=null;$("install").hidden=true}};
 if("serviceWorker" in navigator&&location.protocol!=="file:")navigator.serviceWorker.register("./sw.js").catch(console.error);
+async function initializeSupabase(){
+ const cfg=window.CAP_SUPABASE_CONFIG;
+ if(!cfg?.url||!cfg?.publishableKey||cfg.url.includes("VOTRE_")||cfg.publishableKey.includes("VOTRE_"))return;
+ if(!window.supabase?.createClient){const el=$("cloud-status");if(el)el.textContent="Client Supabase indisponible (vérifiez Internet).";return}
+ try{
+  supabaseClient=window.supabase.createClient(cfg.url,cfg.publishableKey,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+  const {data,error}=await supabaseClient.auth.getSession();if(error)throw error;
+  authSession=data.session;
+  if(authSession)startCapCloud(supabaseClient,authSession.user.id).catch(e=>console.error(e));
+  const {data:listener}=supabaseClient.auth.onAuthStateChange((event,session)=>{
+   authSession=session;
+   if(event==="SIGNED_OUT"){if(cloudController)cloudController.stop();cloudController=null;cloudUserId=null;const el=$("cloud-status");if(el)el.textContent="Déconnecté"}
+   else if(session&&!cloudController){startCapCloud(supabaseClient,session.user.id).catch(e=>{console.error(e);const el=$("cloud-status");if(el)el.textContent="Erreur de synchronisation : "+e.message})}
+   if(page==="settings")settings();
+  });
+ }catch(e){console.error(e);const el=$("cloud-status");if(el)el.textContent="Supabase indisponible : "+e.message}
+}
 render();
+initializeSupabase();
 
 
 
